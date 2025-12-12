@@ -1,0 +1,575 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Interactive Cubic Bézier Rope (Manual Math + Spring + Motion)</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0f14; }
+    canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: default; }
+
+    .hud{
+      position: fixed; left: 12px; top: 12px;
+      font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      color: rgba(255,255,255,0.88);
+      background: rgba(0,0,0,0.35);
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 10px;
+      padding: 10px 12px;
+      user-select: none;
+      pointer-events: none;
+      max-width: 560px;
+      white-space: pre;
+    }
+
+    .hint{
+      position: fixed; right: 12px; bottom: 12px;
+      font: 12px/1.35 system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+      color: rgba(255,255,255,0.82);
+      background: rgba(0,0,0,0.35);
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 10px;
+      padding: 10px 12px;
+      user-select: none;
+      max-width: min(560px, calc(100vw - 24px));
+    }
+
+    .kbd { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+
+    #motionBanner{
+      position: fixed; left: 0; top: 0; width: 100%;
+      display: none;
+      z-index: 10;
+      background: rgba(20, 20, 24, 0.92);
+      border-bottom: 1px solid rgba(255,255,255,0.10);
+      padding: 10px 12px;
+      box-sizing: border-box;
+      color: rgba(255,255,255,0.92);
+      font: 13px/1.25 system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    #motionBanner button{
+      appearance: none;
+      border: 1px solid rgba(255,255,255,0.18);
+      background: rgba(255,255,255,0.08);
+      color: rgba(255,255,255,0.92);
+      padding: 8px 10px;
+      border-radius: 10px;
+      cursor: pointer;
+      font-weight: 600;
+      margin-left: 10px;
+    }
+
+    #motionBanner button:active { transform: translateY(1px); }
+  </style>
+</head>
+
+<body>
+  <canvas id="c"></canvas>
+
+  <div id="motionBanner">
+    Motion control available.
+    <button id="enableMotionBtn" type="button">Enable Motion</button>
+    <span style="opacity:0.8;margin-left:10px;">(iOS requires permission)</span>
+  </div>
+
+  <div class="hud" id="hud"></div>
+
+  <div class="hint">
+    Drag <span class="kbd">P1</span> or <span class="kbd">P2</span>. Otherwise steer with mouse or motion.<br/>
+    Keys: <span class="kbd">[</span>/<span class="kbd">]</span> stiffness, <span class="kbd">-</span>/<span class="kbd">=</span> damping,
+    <span class="kbd">T</span> tangents, <span class="kbd">R</span> reset, <span class="kbd">M</span> motion toggle.<br/>
+    Scroll: stiffness (desktop).
+  </div>
+
+<script>
+"use strict";
+
+// Vec2
+class Vec2 {
+  constructor(x = 0, y = 0) { this.x = x; this.y = y; }
+  clone() { return new Vec2(this.x, this.y); }
+  set(x, y) { this.x = x; this.y = y; return this; }
+  copy(v) { this.x = v.x; this.y = v.y; return this; }
+  add(v) { this.x += v.x; this.y += v.y; return this; }
+  sub(v) { this.x -= v.x; this.y -= v.y; return this; }
+  mul(s) { this.x *= s; this.y *= s; return this; }
+  div(s) { this.x /= s; this.y /= s; return this; }
+  len() { return Math.hypot(this.x, this.y); }
+  lenSq() { return this.x*this.x + this.y*this.y; }
+  normalize() {
+    const l = this.len();
+    if (l > 1e-9) { this.x /= l; this.y /= l; }
+    return this;
+  }
+}
+
+// Cubic Bezier: B(t), B'(t)
+class CubicBezier {
+  constructor(p0, p1, p2, p3) { this.p0 = p0; this.p1 = p1; this.p2 = p2; this.p3 = p3; }
+
+  pointInto(t, out) {
+    const u = 1 - t;
+    const uu = u * u;
+    const uuu = uu * u;
+    const tt = t * t;
+    const ttt = tt * t;
+
+    const b1 = 3 * uu * t;
+    const b2 = 3 * u * tt;
+
+    out.x = (uuu * this.p0.x) + (b1 * this.p1.x) + (b2 * this.p2.x) + (ttt * this.p3.x);
+    out.y = (uuu * this.p0.y) + (b1 * this.p1.y) + (b2 * this.p2.y) + (ttt * this.p3.y);
+    return out;
+  }
+
+  derivativeInto(t, out) {
+    const u = 1 - t;
+    const uu = u * u;
+    const tt = t * t;
+
+    const a = 3 * uu;
+    const b = 6 * u * t;
+    const c = 3 * tt;
+
+    out.x = a * (this.p1.x - this.p0.x) + b * (this.p2.x - this.p1.x) + c * (this.p3.x - this.p2.x);
+    out.y = a * (this.p1.y - this.p0.y) + b * (this.p2.y - this.p1.y) + c * (this.p3.y - this.p2.y);
+    return out;
+  }
+}
+
+// Spring: a = k*(target-pos) - d*vel
+class SpringPoint {
+  constructor(pos) {
+    this.pos = pos.clone();
+    this.vel = new Vec2(0, 0);
+    this.target = pos.clone();
+  }
+  step(dt, k, damping) {
+    const ax = k * (this.target.x - this.pos.x) - damping * this.vel.x;
+    const ay = k * (this.target.y - this.pos.y) - damping * this.vel.y;
+
+    this.vel.x += ax * dt;
+    this.vel.y += ay * dt;
+
+    this.pos.x += this.vel.x * dt;
+    this.pos.y += this.vel.y * dt;
+  }
+}
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d", { alpha: false });
+const hudEl = document.getElementById("hud");
+const motionBanner = document.getElementById("motionBanner");
+const enableMotionBtn = document.getElementById("enableMotionBtn");
+
+ctx.lineCap = "round";
+ctx.lineJoin = "round";
+
+let DPR = 1;
+
+function resize() {
+  DPR = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+  canvas.width = Math.floor(window.innerWidth * DPR);
+  canvas.height = Math.floor(window.innerHeight * DPR);
+  canvas.style.width = window.innerWidth + "px";
+  canvas.style.height = window.innerHeight + "px";
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+window.addEventListener("resize", () => { resize(); resetLayout(); });
+
+const state = {
+  p0: new Vec2(),
+  p3: new Vec2(),
+
+  base1: new Vec2(),
+  base2: new Vec2(),
+
+  s1: new SpringPoint(new Vec2()),
+  s2: new SpringPoint(new Vec2()),
+
+  pointer: new Vec2(),
+  pointerDown: false,
+  dragWhich: null,
+
+  motionPossible: false,
+  motionListenerAttached: false,
+  motionEnabled: false,
+  lastBeta: 0,
+  lastGamma: 0,
+  lastMotionTS: 0,
+
+  k: 35.0,
+  damping: 9.0,
+
+  sampleStep: 0.01,
+  tangentStep: 0.1,
+  tangentLen: 28,
+  cpRadius: 6,
+  influence: 0.55,
+  showTangents: true
+};
+
+function resetLayout() {
+  const w = canvas.width;
+  const h = canvas.height;
+
+  state.p0.set(w * 0.14, h * 0.52);
+  state.p3.set(w * 0.86, h * 0.52);
+
+  state.base1.set(w * 0.36, h * 0.42);
+  state.base2.set(w * 0.64, h * 0.62);
+
+  state.s1.pos.copy(state.base1);
+  state.s2.pos.copy(state.base2);
+  state.s1.vel.set(0, 0);
+  state.s2.vel.set(0, 0);
+  state.s1.target.copy(state.base1);
+  state.s2.target.copy(state.base2);
+
+  state.pointer.set(w * 0.5, h * 0.5);
+}
+
+
+function clamp(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }
+
+function clear() {
+  ctx.fillStyle = "#0b0f14";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+}
+
+function drawLine(a, b, stroke, w = 1) {
+  ctx.beginPath();
+  ctx.moveTo(a.x, a.y);
+  ctx.lineTo(b.x, b.y);
+  ctx.lineWidth = w;
+  ctx.strokeStyle = stroke;
+  ctx.stroke();
+}
+
+function drawCircle(p, r, fill, stroke) {
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+  if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+  if (stroke) { ctx.lineWidth = Math.max(1, DPR); ctx.strokeStyle = stroke; ctx.stroke(); }
+}
+
+function drawText(x, y, text) {
+  ctx.fillStyle = "rgba(255,255,255,0.85)";
+  ctx.font = `${12 * DPR}px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace`;
+  ctx.fillText(text, x, y);
+}
+
+function toCanvasSpace(clientX, clientY, out) {
+  const rect = canvas.getBoundingClientRect();
+  out.x = (clientX - rect.left) * DPR;
+  out.y = (clientY - rect.top) * DPR;
+  return out;
+}
+
+function hitTest(p, center, r) {
+  const dx = p.x - center.x;
+  const dy = p.y - center.y;
+  return (dx * dx + dy * dy) <= (r * r);
+}
+
+// Input (pointer + device orientation)
+const MOTION_FRESH_MS = 250;
+
+const _center = new Vec2();
+const _off = new Vec2();
+const _pxOff = new Vec2();
+
+function updateTargetsFromPointer() {
+  const w = canvas.width;
+  const h = canvas.height;
+
+  _center.set(w * 0.5, h * 0.5);
+  _off.x = (state.pointer.x - _center.x) / (w * 0.5);
+  _off.y = (state.pointer.y - _center.y) / (h * 0.5);
+
+  _off.x = clamp(_off.x, -1, 1);
+  _off.y = clamp(_off.y, -1, 1);
+
+  const amp = Math.min(w, h) * 0.18 * state.influence;
+  _pxOff.set(_off.x * amp, _off.y * amp);
+
+  state.s1.target.copy(state.base1).add(_pxOff);
+  state.s2.target.copy(state.base2).sub(_pxOff);
+}
+
+function updateTargetsFromMotion(now) {
+  const freshnessMs = now - state.lastMotionTS;
+  if (freshnessMs > MOTION_FRESH_MS) return false;
+
+  const g = clamp(state.lastGamma / 45, -1, 1);
+  const b = clamp(state.lastBeta / 60, -1, 1);
+
+  const w = canvas.width;
+  const h = canvas.height;
+
+  const amp = Math.min(w, h) * 0.22 * state.influence;
+  _pxOff.set(g * amp, b * amp);
+
+  state.s1.target.copy(state.base1).add(_pxOff);
+  state.s2.target.copy(state.base2).sub(_pxOff);
+  return true;
+}
+
+function updateTargets(now) {
+  if (state.dragWhich) return;
+  if (state.motionEnabled) {
+    const used = updateTargetsFromMotion(now);
+    if (used) return;
+  }
+  updateTargetsFromPointer();
+}
+
+const _pTmp = new Vec2();
+
+function updateHoverCursor(p) {
+  const r = (state.cpRadius * DPR) * 2.2;
+  const overP1 = hitTest(p, state.s1.pos, r);
+  const overP2 = hitTest(p, state.s2.pos, r);
+
+  if (state.dragWhich) { canvas.style.cursor = "grabbing"; return; }
+  canvas.style.cursor = (overP1 || overP2) ? "grab" : "default";
+}
+
+canvas.addEventListener("pointerdown", (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  state.pointerDown = true;
+
+  toCanvasSpace(e.clientX, e.clientY, _pTmp);
+  state.pointer.copy(_pTmp);
+
+  const r = (state.cpRadius * DPR) * 2.2;
+
+  if (hitTest(_pTmp, state.s1.pos, r)) state.dragWhich = "p1";
+  else if (hitTest(_pTmp, state.s2.pos, r)) state.dragWhich = "p2";
+  else state.dragWhich = null;
+
+  if (state.dragWhich === "p1") state.s1.target.copy(_pTmp);
+  if (state.dragWhich === "p2") state.s2.target.copy(_pTmp);
+
+  updateHoverCursor(_pTmp);
+});
+
+canvas.addEventListener("pointermove", (e) => {
+  toCanvasSpace(e.clientX, e.clientY, _pTmp);
+  state.pointer.copy(_pTmp);
+
+  if (state.pointerDown && state.dragWhich) {
+    if (state.dragWhich === "p1") state.s1.target.copy(_pTmp);
+    if (state.dragWhich === "p2") state.s2.target.copy(_pTmp);
+  }
+
+  updateHoverCursor(_pTmp);
+});
+
+function endPointer(e) {
+  try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+  state.pointerDown = false;
+  state.dragWhich = null;
+  canvas.style.cursor = "default";
+}
+
+canvas.addEventListener("pointerup", endPointer);
+canvas.addEventListener("pointercancel", endPointer);
+
+window.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const dir = e.deltaY > 0 ? -3 : 3;
+  state.k = clamp(state.k + dir, 5, 120);
+}, { passive: false });
+
+function handleOrientation(e) {
+  if (e.beta == null || e.gamma == null) return;
+  state.lastBeta = e.beta;
+  state.lastGamma = e.gamma;
+  state.lastMotionTS = performance.now();
+}
+
+function isLikelyMobileOrTablet() {
+  const hasTouch = (navigator.maxTouchPoints || 0) > 0;
+  const coarse =
+    window.matchMedia &&
+    (window.matchMedia("(any-pointer: coarse)").matches || window.matchMedia("(pointer: coarse)").matches);
+  return hasTouch || coarse;
+}
+
+function showMotionBanner(show) {
+  motionBanner.style.display = show ? "block" : "none";
+}
+
+async function attachMotionListenerIfAllowed() {
+  if (!("DeviceOrientationEvent" in window)) return false;
+
+  if (typeof DeviceOrientationEvent.requestPermission === "function") {
+    const res = await DeviceOrientationEvent.requestPermission();
+    if (res !== "granted") return false;
+  }
+
+  if (!state.motionListenerAttached) {
+    window.addEventListener("deviceorientation", handleOrientation, { passive: true });
+    state.motionListenerAttached = true;
+  }
+  return true;
+}
+
+async function setMotionEnabled(on) {
+  if (!state.motionPossible) {
+    state.motionEnabled = false;
+    state.lastMotionTS = 0;
+    return;
+  }
+
+  if (!on) {
+    state.motionEnabled = false;
+    state.lastMotionTS = 0;
+    return;
+  }
+
+  const ok = await attachMotionListenerIfAllowed();
+  state.motionEnabled = ok;
+
+  if (ok) showMotionBanner(false);
+  else showMotionBanner(true);
+}
+
+function setupMotionUI() {
+  state.motionPossible = ("DeviceOrientationEvent" in window) && isLikelyMobileOrTablet();
+
+  if (!state.motionPossible) { showMotionBanner(false); return; }
+
+  showMotionBanner(true);
+  enableMotionBtn.addEventListener("click", () => { setMotionEnabled(true); });
+}
+
+window.addEventListener("keydown", (e) => {
+  const k = e.key;
+
+  if (k === "t" || k === "T") state.showTangents = !state.showTangents;
+  if (k === "r" || k === "R") resetLayout();
+
+  if (k === "[") state.k = Math.max(1, state.k - 2);
+  if (k === "]") state.k = Math.min(120, state.k + 2);
+
+  if (k === "-" || k === "_") state.damping = Math.max(0, state.damping - 1);
+  if (k === "=" || k === "+") state.damping = Math.min(40, state.damping + 1);
+
+  if (k === "m" || k === "M") {
+    if (state.motionPossible) setMotionEnabled(!state.motionEnabled);
+  }
+});
+
+let lastT = performance.now();
+let fpsSmoothed = 60;
+
+let accumulator = 0;
+const fixedDt = 1 / 120;
+const maxAcc = 0.06;
+const maxSteps = 10;
+
+const _bezP = new Vec2();
+const _bezD = new Vec2();
+
+function frame(now) {
+  const rawDt = (now - lastT) / 1000;
+  lastT = now;
+
+  const capped = Math.min(maxAcc, Math.max(0, rawDt));
+  accumulator += capped;
+
+  const fpsNow = rawDt > 1e-6 ? (1 / rawDt) : 999;
+  fpsSmoothed = fpsSmoothed * 0.9 + fpsNow * 0.1;
+
+  updateTargets(now);
+
+  let steps = 0;
+  while (accumulator >= fixedDt && steps < maxSteps) {
+    state.s1.step(fixedDt, state.k, state.damping);
+    state.s2.step(fixedDt, state.k, state.damping);
+    accumulator -= fixedDt;
+    steps++;
+  }
+
+  if (steps === maxSteps) accumulator = 0;
+
+  const bez = new CubicBezier(state.p0, state.s1.pos, state.s2.pos, state.p3);
+
+  clear();
+
+  ctx.lineWidth = 1 * DPR;
+  ctx.setLineDash([6 * DPR, 6 * DPR]);
+  drawLine(state.p0, state.s1.pos, "rgba(255,255,255,0.12)", 1 * DPR);
+  drawLine(state.s1.pos, state.s2.pos, "rgba(255,255,255,0.10)", 1 * DPR);
+  drawLine(state.s2.pos, state.p3, "rgba(255,255,255,0.12)", 1 * DPR);
+  ctx.setLineDash([]);
+
+  ctx.beginPath();
+  bez.pointInto(0, _bezP);
+  ctx.moveTo(_bezP.x, _bezP.y);
+
+  for (let t = state.sampleStep; t <= 1 + 1e-9; t += state.sampleStep) {
+    const tt = t > 1 ? 1 : t;
+    bez.pointInto(tt, _bezP);
+    ctx.lineTo(_bezP.x, _bezP.y);
+  }
+
+  ctx.lineWidth = 2.5 * DPR;
+  ctx.strokeStyle = "rgba(120,200,255,0.95)";
+  ctx.stroke();
+
+  if (state.showTangents) {
+    const L = state.tangentLen * DPR;
+    for (let t = 0; t <= 1 + 1e-9; t += state.tangentStep) {
+      const tt = t > 1 ? 1 : t;
+
+      bez.pointInto(tt, _bezP);
+      bez.derivativeInto(tt, _bezD);
+
+      if (_bezD.lenSq() < 1e-10) continue;
+      _bezD.normalize().mul(L);
+
+      _bezD.add(_bezP); // _bezD becomes q
+      drawLine(_bezP, _bezD, "rgba(255,180,90,0.65)", 1.25 * DPR);
+    }
+  }
+
+  const r = state.cpRadius * DPR;
+  drawCircle(state.p0, r, "rgba(255,255,255,0.22)", "rgba(255,255,255,0.25)");
+  drawCircle(state.p3, r, "rgba(255,255,255,0.22)", "rgba(255,255,255,0.25)");
+  drawCircle(state.s1.pos, r, "rgba(120,255,180,0.85)", "rgba(0,0,0,0.22)");
+  drawCircle(state.s2.pos, r, "rgba(255,120,210,0.85)", "rgba(0,0,0,0.22)");
+
+  drawText(state.p0.x + 10 * DPR, state.p0.y - 10 * DPR, "P0");
+  drawText(state.s1.pos.x + 10 * DPR, state.s1.pos.y - 10 * DPR, "P1");
+  drawText(state.s2.pos.x + 10 * DPR, state.s2.pos.y - 10 * DPR, "P2");
+  drawText(state.p3.x + 10 * DPR, state.p3.y - 10 * DPR, "P3");
+
+  const motionFresh = state.motionEnabled && (now - state.lastMotionTS <= MOTION_FRESH_MS);
+  const inputMode = state.dragWhich ? `dragging ${state.dragWhich.toUpperCase()}` : (motionFresh ? "motion" : "pointer");
+
+  hudEl.textContent =
+`Interactive Cubic Bézier Rope (manual)
+FPS: ${fpsSmoothed.toFixed(0)}   DPR: ${DPR.toFixed(2)}   fixedDt: ${(fixedDt*1000).toFixed(2)} ms
+k (stiffness): ${state.k.toFixed(1)}   damping: ${state.damping.toFixed(1)}
+sampleStep: ${state.sampleStep}   tangentStep: ${state.tangentStep}   tangents: ${state.showTangents ? "ON" : "OFF"}
+input: ${inputMode}
+physics: a = k*(target-pos) - damping*vel (semi-implicit Euler)`;
+
+  requestAnimationFrame(frame);
+}
+
+resize();
+resetLayout();
+setupMotionUI();
+
+requestAnimationFrame((t) => {
+  lastT = t;
+  requestAnimationFrame(frame);
+});
+</script>
+</body>
+</html>
